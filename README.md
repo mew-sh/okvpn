@@ -9,7 +9,8 @@ Built in Go, reconstructed from browser VPN extensions, with a built-in terminal
 - **One local endpoint**: HTTP proxy and SOCKS5 on the same port, auto-detected per connection.
 - **14 free providers**: VeePN, Browsec, Urban VPN, 1ClickVPN, Green VPN, 1VPN, Mango, Planet VPN, VPNLY, UVPN, WorkingVPN, Turbo VPN, Zippa and TouchVPN.
 - **Auto selection on startup**: probes every provider concurrently (DNS/API, tunnel and TLS) and picks the fastest working one.
-- **Live TUI**: change provider, region, listen port or DNS without restarting; provider/region lists probe connectivity as you open them.
+- **Live TUI**: change provider, region, listen port or DNS without restarting; start, stop and restart the tunnel; provider/region lists probe connectivity as you open them.
+- **Persisted tunnel state**: `state` (`running` or `stopped`) is stored in the config file and restored on startup.
 - **Headless mode**: `-no-tui` for servers, scripts and process managers.
 - **JSON config**: generated automatically on first run; TUI changes are saved back atomically.
 - **Static binaries**: pure Go (`CGO_ENABLED=0`) for Windows, Linux and macOS.
@@ -72,7 +73,7 @@ Give the port to any app that supports an HTTP or SOCKS5 proxy.
 Run without `-no-tui` to open the interactive UI:
 
 ```text
-okvpn  free  ● listening
+okvpn v0.1.abcdef  free  ● listening
 target  veepn/nl    listen  127.0.0.1:10780    dns  system
 ────────────────────────────────────────────────────────────
  [1] location      pick provider, then region (checks connectivity live)
@@ -80,6 +81,8 @@ target  veepn/nl    listen  127.0.0.1:10780    dns  system
  [3] DNS           custom resolver (empty = system)
  [4] quick switch  type <provider>/<region>
  [5] check         probe all providers
+ [s] stop tunnel   close listener and active connections
+ [r] restart tunnel stop, reconnect and start listener again
  [q] quit
 ```
 
@@ -90,9 +93,11 @@ target  veepn/nl    listen  127.0.0.1:10780    dns  system
 | `3` | Set a custom DNS resolver IP (for example `1.1.1.1`). Empty input restores system DNS. |
 | `4` | Quick switch: type `provider/region`, for example `urban/us` or `veepn/sg`. |
 | `5` | Probe every provider and show the result table. `Enter` switches to the highlighted provider. |
+| `s` | Start or stop the tunnel. Stopping closes the listener and all active client connections; starting binds the configured listener again. |
+| `r` | Restart the tunnel: close the listener and active connections, then bind and start accepting again. |
 | `q` / `Ctrl+C` | Quit and close the listener and live connections. |
 
-Provider, region, listen address and DNS changes are written back to the active config file. Target changes are atomic: the new upstream is fetched first; if it fails, the current target stays active. In-flight connections finish on the old upstream; new connections use the new one.
+Provider, region, listen address, DNS and tunnel state changes are written back to the active config file. Target changes are atomic: the new upstream is fetched first; if it fails, the current target stays active. In-flight connections finish on the old upstream; new connections use the new one.
 
 ## Configuration
 
@@ -102,6 +107,7 @@ Default config generated on first run:
 {
   "listen": "127.0.0.1:10780",
   "dns": "",
+  "state": "running",
   "provider": "auto",
   "region": "optimal",
   "token": ""
@@ -112,6 +118,7 @@ Default config generated on first run:
 |---|---|
 | `listen` | Local HTTP + SOCKS5 bind address. Keep it on `127.0.0.1` unless you need LAN access — the local listener has no authentication. |
 | `dns` | Optional resolver IP used for dialing upstream provider hosts (`1.1.1.1`, `8.8.8.8`, ...). Empty means system DNS. Plain UDP/53, single resolver. |
+| `state` | Tunnel state: `running` (start listener on launch) or `stopped` (launch without binding; TUI starts with `s`, headless waits for a signal). Missing or empty defaults to `running`. |
 | `provider` | `auto`, a provider name, or `<provider>/<region>`. `auto` probes all providers and picks the fastest working one. |
 | `region` | `optimal`, `list`, or a region code such as `nl`, `sg`, `us-va`. `optimal` uses the provider's default region. |
 | `token` | Optional VeePN premium magic token. Leave empty for free tier. |
@@ -136,6 +143,7 @@ okvpn [flags]
 | `-token <magic>` | VeePN premium magic token. |
 | `-check` | Probe every provider concurrently, print an `OK`/`FAIL` table with latency, then exit. |
 | `-no-tui` | Headless mode; runs until SIGINT/SIGTERM. |
+| `-version` | Print the build version (`okvpn v0.1.<hash6>`) and exit. |
 | `-h` | Show all flags. |
 
 Examples:
@@ -208,13 +216,13 @@ CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o d
 ### GitHub Actions and releases
 
 - `.github/workflows/ci.yml` runs `go vet`, `go test` and cross-compiles all targets on pushes to `main` and pull requests.
-- `.github/workflows/release.yml` runs on tags matching `v*` (or manually via **Actions → Release → Run workflow**). It builds all binaries, generates `SHA256SUMS` and publishes a GitHub Release with the binaries and checksums.
+- `.github/workflows/release.yml` runs on tags matching `v*` (or manually via **Actions → Release → Run workflow**). It builds all binaries with the tag injected as `-X main.version=<tag>`, generates `SHA256SUMS` and publishes a GitHub Release with the binaries and checksums.
 
-Create a release:
+Create a release. Version format is `v0.<release-int>.<commit-hash6>`:
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git tag v0.1.<commit-hash6>
+git push origin v0.1.<commit-hash6>
 ```
 
 ## Limitations
@@ -224,6 +232,7 @@ git push origin v1.0.0
 - Custom DNS resolves upstream provider hostnames only; destination hostnames in `CONNECT` are resolved by the upstream provider.
 - Free provider APIs are unofficial and may break; the TUI check exists to identify working providers.
 - Turbo proxy TLS certificates can be expired; verification is skipped only for those upstream proxy connections.
+- `state: "stopped"` in headless mode keeps the process alive without opening a listener until SIGINT/SIGTERM.
 - The local listener has no auth — do not bind it to a public interface.
 - Use this software only where permitted by the applicable provider terms and local law.
 

@@ -51,6 +51,13 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Determine version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "VERSION=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=v0.0.${GITHUB_SHA::6}" >> "$GITHUB_ENV"
+          fi
       - name: Build ${{ matrix.asset }}
         env:
           CGO_ENABLED: "0"
@@ -58,7 +65,7 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
         run: |
           mkdir -p dist
-          go build -trimpath -ldflags="-s -w" -o "dist/${{ matrix.asset }}" .
+          go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "dist/${{ matrix.asset }}" .
       - uses: actions/upload-artifact@v7
         with:
           name: okvpn-${{ matrix.goos }}-${{ matrix.goarch }}

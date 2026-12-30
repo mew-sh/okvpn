@@ -46,6 +46,7 @@ type tuiState struct {
 	provider  string // active provider name
 	region    string // active region id
 	premium   bool
+	state     string // persisted tunnel state: running | stopped
 	providers map[string]provider
 	order     []string // provider names in display order
 	ln        net.Listener
@@ -79,6 +80,18 @@ func (s *tuiState) currentListen() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.listen
+}
+
+func (s *tuiState) isRunning() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ln != nil
+}
+
+func (s *tuiState) isStopped() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state == stateStopped
 }
 
 // dialer returns the custom-DNS dialer wired into the proxy server, or nil
@@ -131,6 +144,18 @@ func (s *tuiState) snapshot() tuiViewState {
 	return v
 }
 
+// ensureServerLocked returns the proxy server, creating it on first use.
+// Caller must hold s.mu.
+func (s *tuiState) ensureServerLocked() *proxyServer {
+	if s.server == nil {
+		s.server = &proxyServer{up: s.up}
+		if s.up != nil {
+			s.up.setDialer(s.server.dialHost)
+		}
+	}
+	return s.server
+}
+
 // restartListener binds newAddr before closing the old listener, so a failed
 // port change leaves the previous listener running.
 func (s *tuiState) restartListener(newAddr string) error {
@@ -145,17 +170,101 @@ func (s *tuiState) restartListener(newAddr string) error {
 	s.ln = ln
 	s.listen = newAddr
 	s.listenErr = ""
-	if s.server == nil {
-		s.server = &proxyServer{up: s.up}
-		if s.up != nil {
-			s.up.setDialer(s.server.dialHost)
-		}
-	}
-	s.server.setListener(ln)
-	go s.server.acceptLoop(ln)
+	s.state = stateRunning
+	srv := s.ensureServerLocked()
+	srv.setListener(ln)
+	go srv.acceptLoop(ln)
 	if old != nil {
 		old.Close()
 	}
+	return nil
+}
+
+// setListen updates the configured address without starting a stopped tunnel.
+func (s *tuiState) setListen(addr string) error {
+	s.mu.Lock()
+	s.listen = addr
+	s.listenErr = ""
+	s.mu.Unlock()
+	return nil
+}
+
+// startTunnel binds the configured listener and persists state=running.
+func (s *tuiState) startTunnel() error {
+	s.mu.Lock()
+	if s.ln != nil {
+		s.state = stateRunning
+		s.mu.Unlock()
+		return nil
+	}
+	addr := s.listen
+	if addr == "" {
+		addr = "127.0.0.1:10780"
+		s.listen = addr
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		s.listenErr = err.Error()
+		s.mu.Unlock()
+		return err
+	}
+	srv := s.ensureServerLocked()
+	s.ln = ln
+	s.listenErr = ""
+	s.state = stateRunning
+	srv.setListener(ln)
+	go srv.acceptLoop(ln)
+	s.mu.Unlock()
+	s.persist(map[string]any{"state": stateRunning})
+	s.logf("tunnel started, listening on %s", addr)
+	return nil
+}
+
+// stopTunnel closes the listener and all live connections, and persists
+// state=stopped. The proxy server can be started again later.
+func (s *tuiState) stopTunnel() error {
+	s.mu.Lock()
+	s.state = stateStopped
+	s.ln = nil
+	srv := s.server
+	s.mu.Unlock()
+	if srv != nil {
+		srv.stopListener()
+	}
+	s.persist(map[string]any{"state": stateStopped})
+	s.logf("tunnel stopped")
+	return nil
+}
+
+// restartTunnel stops the current listener, closes live connections, and
+// binds the configured address again.
+func (s *tuiState) restartTunnel() error {
+	s.mu.Lock()
+	addr := s.listen
+	if addr == "" {
+		addr = "127.0.0.1:10780"
+		s.listen = addr
+	}
+	srv := s.ensureServerLocked()
+	srv.stopListener()
+	s.ln = nil
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		s.listenErr = err.Error()
+		s.state = stateStopped
+		s.mu.Unlock()
+		s.persist(map[string]any{"state": stateStopped})
+		s.logf("tunnel restart failed: %v", err)
+		return err
+	}
+	s.ln = ln
+	s.listenErr = ""
+	s.state = stateRunning
+	srv.setListener(ln)
+	go srv.acceptLoop(ln)
+	s.mu.Unlock()
+	s.persist(map[string]any{"state": stateRunning})
+	s.logf("tunnel restarted, listening on %s", addr)
 	return nil
 }
 
@@ -296,6 +405,11 @@ type switchMsg struct {
 type portMsg struct {
 	addr string
 	err  error
+}
+
+type tunnelMsg struct {
+	action string
+	err    error
 }
 
 type checkMsg struct {
@@ -531,18 +645,24 @@ func dropLastRune(s string) string {
 	return string(r[:len(r)-1])
 }
 
-func (m model) viewMain() string {
+func (m model) viewMain(v tuiViewState) string {
+	toggle, toggleHint := "start tunnel", "bind listener and route traffic through the proxy"
+	if v.listening {
+		toggle, toggleHint = "stop tunnel", "close listener and active connections"
+	}
 	rows := [][3]string{
 		{"1", "location", "pick provider, then region (checks connectivity live)"},
 		{"2", "listen addr", "change local port (HTTP + SOCKS5)"},
 		{"3", "DNS", "custom resolver (empty = system)"},
 		{"4", "quick switch", "type <provider>/<region>"},
 		{"5", "check", "probe all providers (enter on a row to switch)"},
+		{"s", toggle, toggleHint},
+		{"r", "restart tunnel", "stop, reconnect and start listener again"},
 		{"q", "quit", ""},
 	}
 	var b strings.Builder
 	for _, r := range rows {
-		b.WriteString(" " + tuiKey.Render("["+r[0]+"]") + " " + fmt.Sprintf("%-13s", r[1]))
+		b.WriteString(" " + tuiKey.Render("["+r[0]+"]") + " " + fmt.Sprintf("%-14s", r[1]))
 		if r[2] != "" {
 			b.WriteString(" " + tuiDim.Render(r[2]))
 		}
@@ -725,7 +845,7 @@ func (m model) View() string {
 	}
 	sep := tuiDim.Render(strings.Repeat("─", sepW))
 
-	b.WriteString(tuiTitle.Render("okvpn") + "  ")
+	b.WriteString(tuiTitle.Render("okvpn") + " " + tuiDim.Render(version) + "  ")
 	if v.premium {
 		b.WriteString(tuiOK.Render("premium"))
 	} else {
@@ -759,7 +879,7 @@ func (m model) View() string {
 
 	switch m.mode {
 	case modeMain:
-		b.WriteString(m.viewMain())
+		b.WriteString(m.viewMain(v))
 	case modeProvider:
 		b.WriteString(m.viewProvider(v))
 	case modeRegion:
@@ -882,6 +1002,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.st.persist(map[string]any{"listen": msg.addr})
 		}
 		return m, nil
+	case tunnelMsg:
+		m.busy = false
+		m.status = ""
+		if msg.err != nil {
+			m.err = "tunnel " + msg.action + ": " + msg.err.Error()
+		} else {
+			m.err = ""
+		}
+		return m, nil
 	case tea.KeyMsg:
 		return m, m.handleKey(msg)
 	}
@@ -907,6 +1036,14 @@ func (m *model) handleKey(msg tea.KeyMsg) tea.Cmd {
 		case "q":
 			m.quitting = true
 			return tea.Quit
+		case "s":
+			action := "start"
+			if m.st.isRunning() {
+				action = "stop"
+			}
+			return m.beginTunnelAction(action)
+		case "r":
+			return m.beginTunnelAction("restart")
 		case "1":
 			m.stopRegionChecks()
 			m.providers = m.st.providerOrder()
@@ -1058,6 +1195,34 @@ func (m *model) handleKey(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+func (m *model) beginTunnelAction(action string) tea.Cmd {
+	if m.busy {
+		return nil
+	}
+	status := map[string]string{
+		"start":   "starting tunnel...",
+		"stop":    "stopping tunnel...",
+		"restart": "restarting tunnel...",
+	}[action]
+	m.busy = true
+	m.status = status
+	m.mode = modeMain
+	m.err = ""
+	st := m.st
+	return func() tea.Msg {
+		var err error
+		switch action {
+		case "start":
+			err = st.startTunnel()
+		case "stop":
+			err = st.stopTunnel()
+		case "restart":
+			err = st.restartTunnel()
+		}
+		return tunnelMsg{action: action, err: err}
+	}
+}
+
 func (m *model) beginSwitch(provider, region string) tea.Cmd {
 	m.stopRegionChecks()
 	if provider == "" {
@@ -1100,7 +1265,11 @@ func (m *model) submitInput() tea.Cmd {
 		m.mode = modeMain
 		m.err = ""
 		st := m.st
+		stopped := st.isStopped()
 		return func() tea.Msg {
+			if stopped {
+				return portMsg{addr: addr, err: st.setListen(addr)}
+			}
 			return portMsg{addr: addr, err: st.restartListener(addr)}
 		}
 	case modeDNS:
@@ -1166,6 +1335,10 @@ func normalizeListen(s string) string {
 
 // runTUI drives the interactive UI; it returns when the user quits.
 func runTUI(ctx context.Context, ps *proxyServer, cfg appConfig, up *upstream, ui uiInit) {
+	state := cfg.State
+	if state == "" {
+		state = stateRunning
+	}
 	st := &tuiState{
 		up:        up,
 		server:    ps,
@@ -1174,6 +1347,7 @@ func runTUI(ctx context.Context, ps *proxyServer, cfg appConfig, up *upstream, u
 		provider:  ui.provider,
 		region:    ui.region,
 		premium:   ui.premium,
+		state:     state,
 		providers: ui.providers,
 		order:     ui.order,
 	}
@@ -1187,10 +1361,11 @@ func runTUI(ctx context.Context, ps *proxyServer, cfg appConfig, up *upstream, u
 		st.logf("=== session start, target %s/%s ===", ui.provider, ui.region)
 		defer f.Close()
 	}
-	if err := st.restartListener(cfg.Listen); err != nil {
+	if cfg.State == stateStopped {
+		st.logf("tunnel stopped (state=stopped)")
+	} else if err := st.startTunnel(); err != nil {
 		log.Fatalf("listen: %v", err)
 	}
-	st.logf("listening on %s", cfg.Listen)
 	st.logf("target %s/%s", ui.provider, ui.region)
 
 	// hook upstream dial logging

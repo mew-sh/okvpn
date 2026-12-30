@@ -43,6 +43,15 @@ const (
 	badServerTTL   = 30 * time.Second
 )
 
+// version is overridden at release build time via -ldflags "-X main.version=...".
+var version = "dev"
+
+// Tunnel state values persisted in config.json as "state".
+const (
+	stateRunning = "running"
+	stateStopped = "stopped"
+)
+
 // clientTimeout bounds how long a local client may take to send its handshake;
 // a var so tests can shrink it.
 var clientTimeout = 30 * time.Second
@@ -766,7 +775,8 @@ type proxyServer struct {
 	connMu sync.Mutex
 	conns  map[net.Conn]struct{}
 	ln     net.Listener
-	closed bool
+	closed bool // permanent shutdown; no new listener/connections allowed
+	paused bool // stopped via TUI; can be resumed
 }
 
 func (p *proxyServer) serve() error {
@@ -788,17 +798,35 @@ func (p *proxyServer) serveOn(ln net.Listener) {
 	p.acceptLoop(ln)
 }
 
-// setListener records the active listener so shutdown() can close it.
+// setListener records the active listener and marks the proxy accepting conns.
 func (p *proxyServer) setListener(ln net.Listener) {
 	p.connMu.Lock()
 	p.ln = ln
+	p.paused = false
 	p.connMu.Unlock()
 }
 
-// shutdown stops accepting and closes all live connections.
+// stopListener stops accepting and closes all live connections without
+// permanently shutting the server down; startTunnel can bind a new listener.
+func (p *proxyServer) stopListener() {
+	p.connMu.Lock()
+	p.paused = true
+	ln := p.ln
+	p.ln = nil
+	if ln != nil {
+		ln.Close()
+	}
+	for c := range p.conns {
+		c.Close()
+	}
+	p.connMu.Unlock()
+}
+
+// shutdown stops accepting and closes all live connections permanently.
 func (p *proxyServer) shutdown() {
 	p.connMu.Lock()
 	p.closed = true
+	p.paused = true
 	if p.ln != nil {
 		p.ln.Close()
 		p.ln = nil
@@ -864,7 +892,7 @@ func (p *proxyServer) dialHost(host, port string) (net.Conn, error) {
 
 func (p *proxyServer) handle(conn net.Conn) {
 	p.connMu.Lock()
-	if p.closed {
+	if p.closed || p.paused {
 		p.connMu.Unlock()
 		conn.Close()
 		return
@@ -1066,6 +1094,7 @@ func socksReply(conn net.Conn, rep byte) {
 type appConfig struct {
 	Listen   string `json:"listen"`
 	DNS      string `json:"dns"`      // custom resolver IP for outbound dials (empty = system)
+	State    string `json:"state"`    // tunnel state: running | stopped
 	Provider string `json:"provider"` // see providerOrder in main()
 	Region   string `json:"region"`   // 'optimal', 'list', or region code
 	Token    string `json:"token"`    // veepn premium magic token (empty = free)
@@ -1132,7 +1161,7 @@ func configFilePath(path, exeDir string) string {
 // No -config flag: use ./config.json, then the exe dir; first run
 // without any file writes a template there and exits.
 func loadConfig(path, exeDir string) (appConfig, bool, error) {
-	cfg := appConfig{Listen: "127.0.0.1:10780", Region: "optimal"}
+	cfg := appConfig{Listen: "127.0.0.1:10780", Region: "optimal", State: stateRunning}
 	p := configFilePath(path, exeDir)
 	b, err := os.ReadFile(p)
 	if err != nil {
@@ -1147,6 +1176,13 @@ func loadConfig(path, exeDir string) (appConfig, bool, error) {
 	cfg.DNS = strings.TrimSpace(cfg.DNS)
 	if cfg.DNS != "" && net.ParseIP(cfg.DNS) == nil {
 		return cfg, false, fmt.Errorf("config %s: invalid dns IP %q", p, cfg.DNS)
+	}
+	cfg.State = strings.ToLower(strings.TrimSpace(cfg.State))
+	if cfg.State == "" {
+		cfg.State = stateRunning
+	}
+	if cfg.State != stateRunning && cfg.State != stateStopped {
+		return cfg, false, fmt.Errorf("config %s: invalid state %q (use running or stopped)", p, cfg.State)
 	}
 	return fillDefaults(cfg), false, nil
 }
@@ -1187,6 +1223,9 @@ func fillDefaults(cfg appConfig) appConfig {
 	if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:10780"
 	}
+	if cfg.State == "" {
+		cfg.State = stateRunning
+	}
 	if cfg.Provider == "" {
 		cfg.Provider = "auto"
 	}
@@ -1215,7 +1254,7 @@ var defaultPlanetPools = []planetPool{
 func writeConfigTemplate(exeDir string) (string, error) {
 	target := filepath.Join(exeDir, defaultConfigName)
 	tpl, err := json.MarshalIndent(appConfig{
-		Listen: "127.0.0.1:10780", DNS: "", Provider: "auto", Region: "optimal", Token: "",
+		Listen: "127.0.0.1:10780", DNS: "", State: stateRunning, Provider: "auto", Region: "optimal", Token: "",
 		OneVPN: &oneVpnList{Cities: []oneVpnCity{}}, Planet: defaultPlanetPools, Turbo: []turboServer{}, Vpnly: defaultVpnlyServers,
 	}, "", "  ")
 	if err != nil {
@@ -1278,6 +1317,13 @@ func runProxy(ctx context.Context, ps *proxyServer, cfg appConfig, up *upstream,
 		runTUI(ctx, ps, cfg, up, ui)
 		return
 	}
+	if cfg.State == stateStopped {
+		log.Println("tunnel stopped (state=stopped); waiting for signal")
+		<-ctx.Done()
+		log.Println("shutting down...")
+		log.Println("bye")
+		return
+	}
 	errCh := make(chan error, 1)
 	go func() { errCh <- ps.serve() }()
 	select {
@@ -1302,7 +1348,12 @@ func main() {
 	magicToken := flag.String("token", "", "veepn premium magic token (overrides config)")
 	check := flag.Bool("check", false, "probe every provider and print which ones work, then exit")
 	noTUI := flag.Bool("no-tui", false, "run headless (no interactive UI)")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Printf("okvpn %s\n", version)
+		return
+	}
 	log.SetFlags(log.LstdFlags)
 
 	exeDir := "."
