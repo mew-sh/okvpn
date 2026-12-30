@@ -1,0 +1,9 @@
+# Build output and runtime files
+/dist/
+/config.json
+/*.log
+/okvpn
+/okvpn.exe
+*.test
+*.exe
+.DS_Store
